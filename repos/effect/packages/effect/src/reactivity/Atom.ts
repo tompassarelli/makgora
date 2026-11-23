@@ -31,7 +31,6 @@ import * as KeyValueStore from "../persistence/KeyValueStore.ts"
 import type { Pipeable } from "../Pipeable.ts"
 import { hasProperty } from "../Predicate.ts"
 import * as Pull from "../Pull.ts"
-import { UnhandledLogLevel } from "../References.ts"
 import * as Scheduler from "../Scheduler.ts"
 import * as Schema from "../Schema.ts"
 import * as Scope from "../Scope.ts"
@@ -254,7 +253,7 @@ const AtomProto = {
       _id: "Atom",
       keepAlive: this.keepAlive,
       lazy: this.lazy,
-      label: this.label
+      label: this.label && [this.label[0], this.label[1]]
     }
   }
 } as const
@@ -607,9 +606,9 @@ const closeScope = (scope: Scope.Closeable): Effect.Effect<void> =>
   Effect.catchCause(
     Scope.close(scope, Exit.void),
     (cause) =>
-      Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.withFiber((fiber) => {
-        const level = fiber.getRef(UnhandledLogLevel)
-        return level ? Effect.logWithLevel(level)("Unhandled error in atom finalizer", cause) : Effect.void
+      Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.ignoreCause(Effect.failCause(cause), {
+        log: "Unhandled",
+        message: "Unhandled error in atom finalizer"
       })
   )
 
@@ -1675,8 +1674,30 @@ export const withLabel: {
 >(2, (self, name) =>
   Object.assign(Object.create(Object.getPrototypeOf(self)), {
     ...self,
-    label: [name, getStackTraceLimit() === 0 ? "" : new Error().stack?.split("\n")[5] ?? ""]
+    label: makeLabel(name, getStackTraceLimit() === 0 ? undefined : new Error())
   }))
+
+// Formatting `error.stack` is slow on some engines (e.g. Hermes), so defer it
+// until the location is read.
+function makeLabel(name: string, error: Error | undefined): readonly [name: string, stack: string] {
+  const label: [name: string, stack: string] = [name, ""]
+  if (error === undefined) {
+    return label
+  }
+  let location = ""
+  Object.defineProperty(label, 1, {
+    configurable: true,
+    enumerable: true,
+    get: () => {
+      if (error !== undefined) {
+        location = error.stack?.split("\n")[5] ?? ""
+        error = undefined
+      }
+      return location
+    }
+  })
+  return label
+}
 
 /**
  * Options for seeding an effect or stream atom through registry initial values
@@ -2622,7 +2643,8 @@ export type SerializableTypeId = "~effect-atom/atom/Atom/Serializable"
  * **Details**
  *
  * The key identifies the atom in dehydrated state, and the encode/decode
- * functions convert between the atom value and its JSON encoding.
+ * functions convert between the atom value and its JSON representation, as
+ * produced by the schema's JSON codec (`Schema.toCodecJson`).
  *
  * @stability unstable
  * @category models
@@ -2684,7 +2706,7 @@ export const serializable: {
   const codecJson = Schema.toCodecJson(options.schema)
   return Object.assign(Object.create(Object.getPrototypeOf(self)), {
     ...self,
-    label: self.label ?? [options.key, getStackTraceLimit() === 0 ? "" : new Error().stack?.split("\n")[5] ?? ""],
+    label: self.label ?? makeLabel(options.key, getStackTraceLimit() === 0 ? undefined : new Error()),
     [SerializableTypeId]: {
       key: options.key,
       encode: Schema.encodeSync(codecJson),

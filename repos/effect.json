@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/Effect-TS/effect.git",
   "prefix": "repos/effect",
-  "tag": "effect@4.0.6",
-  "version": "4.0.6",
-  "commit": "3b28bf686bf26e9700edd39c025aff2744dc5303",
+  "tag": "effect@4.1.4",
+  "version": "4.1.4",
+  "commit": "289a53f7b1fc40049219c6e69022db2fb859c356",
   "license": "MIT",
   "licenseFile": "repos/effect/LICENSE",
   "purpose": "Read-only upstream source, tests and examples for agent reference",
-  "checkedAt": "2026-11-02",
+  "checkedAt": "2026-11-23",
   "checkIntervalDays": 7
 }

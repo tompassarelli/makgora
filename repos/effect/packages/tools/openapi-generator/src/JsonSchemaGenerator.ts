@@ -20,6 +20,7 @@
  */
 import * as Arr from "effect/Array"
 import * as JsonSchema from "effect/JsonSchema"
+import * as Option from "effect/Option"
 import * as Rec from "effect/Record"
 import * as Schema from "effect/Schema"
 import * as SchemaRepresentation from "effect/SchemaRepresentation"
@@ -28,6 +29,13 @@ type Source = "openapi-3.0" | "openapi-3.1"
 interface GenerateOptions {
   readonly onEnter?: ((js: JsonSchema.JsonSchema) => JsonSchema.JsonSchema) | undefined
   readonly multipartSchemaRefs?: MultipartSchemaRefs | undefined
+  readonly includeSchemas?: ReadonlyArray<string> | undefined
+  /**
+   * Closes objects with declared properties when every contributing object schema omits `additionalProperties`.
+   *
+   * @stability experimental
+   */
+  readonly closeObjects?: boolean | undefined
 }
 
 interface HttpApiMultipartSchemaRefs {
@@ -116,8 +124,8 @@ function makeWithRepresentation() {
       }
     }
 
-    const codes = generated.codeDocument.codes.map((code, i) =>
-      renderSchemaTypeAndRuntime(generated.nameMap[i], code, typeOnly, options)
+    const codes = generated.nameMap.map((name, i) =>
+      renderSchemaTypeAndRuntime(name, generated.codeDocument.codes[i], typeOnly, options)
     )
 
     return renderImportArtifacts(generated.codeDocument, !typeOnly) +
@@ -168,8 +176,8 @@ function makeWithRepresentation() {
       recursives.push(renderSchemaTypeAndRuntime($ref, code, false, options))
     }
 
-    const codes = generated.codeDocument.codes.map((code, i) =>
-      renderSchemaTypeAndRuntime(generated.nameMap[i], code, false, options)
+    const codes = generated.nameMap.map((name, i) =>
+      renderSchemaTypeAndRuntime(name, generated.codeDocument.codes[i], false, options)
     )
 
     return renderImportArtifacts(generated.codeDocument, true) +
@@ -199,6 +207,13 @@ function makeWithRepresentation() {
       nameMap.push(name)
       schemas.push(fromSchemaOpenApi(source, js).schema)
     }
+    // Unnamed roots, so included components are emitted as definitions without an alias
+    for (const name of options?.includeSchemas ?? []) {
+      if (!Object.hasOwn(components, name)) {
+        throw new Error(`Included schema ${name} is not a component`)
+      }
+      schemas.push(fromSchemaOpenApi(source, { $ref: `#/components/schemas/${name}` }).schema)
+    }
 
     if (!Arr.isArrayNonEmpty(schemas)) {
       return
@@ -214,6 +229,7 @@ function makeWithRepresentation() {
     const preparedOutputs = new WeakSet<JsonSchema.JsonSchema>()
     const importerOptions: SchemaRepresentation.FromJsonSchemaOptions = {
       patterns: "apply",
+      closeObjects: options?.closeObjects,
       onEnter(js: JsonSchema.JsonSchema) {
         if (preparedOutputs.has(js)) return js
         const cached = preparedSchemas.get(js)
@@ -238,7 +254,8 @@ function makeWithRepresentation() {
       for (let i = 0; i < schemasWithExamples.length; i++) {
         const node = schemasWithExamples[i]
         const examples = node.examples as ReadonlyArray<unknown>
-        const validExamples = examples.filter(Schema.is(exampleSchemas[i]))
+        const decode = Schema.decodeUnknownOption(Schema.toType(exampleSchemas[i]), { onExcessProperty: "error" })
+        const validExamples = examples.filter((example) => Option.isSome(decode(example)))
         if (validExamples.length === examples.length) continue
         if (validExamples.length === 0) {
           delete node.examples
