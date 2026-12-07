@@ -3,7 +3,7 @@ import * as Context from "effect/Context"
 import * as Equal from "effect/Equal"
 import * as Option from "effect/Option"
 import * as Redactable from "effect/Redactable"
-import { describe, it } from "vitest"
+import { describe, it, vi } from "vitest"
 
 interface ContextInternals {
   readonly _flat: unknown
@@ -120,6 +120,16 @@ describe("Context", () => {
     strictEqual(Context.get(context, Ref), undefined)
   })
 
+  it("reads services and reference defaults from contexts built by another copy of effect", async () => {
+    vi.resetModules()
+    const OtherContext: typeof Context = await import("effect/Context")
+    const Ref = Context.Reference<string>("ContextTest/OtherCopyRef", { defaultValue: () => "default" })
+    const context = OtherContext.add(OtherContext.empty(), A, 1)
+
+    strictEqual(Context.get(context, A), 1)
+    strictEqual(Context.get(context, Ref), "default")
+  })
+
   it("bounds deep overlay chains without changing values or order", () => {
     const keys = Array.from({ length: 20 }, (_, i) => Context.Service<number>(`ContextTest/Deep${i}`))
     let context = Context.empty()
@@ -180,6 +190,53 @@ describe("Context", () => {
     }
   })
 
+  it("inherits maxDepth across additions, rebases, and merge", () => {
+    // Depth has no public accessor; inspect rebase boundaries, not policy storage.
+    let context = Context.makeUnsafe(new Map(), { maxDepth: 2 })
+    for (let cycle = 0; cycle < 2; cycle++) {
+      context = Context.add(context, A, 1).pipe(Context.add(B, 2))
+      strictEqual((context as unknown as { depth: number }).depth, 2)
+      context = Context.add(context, C, 3)
+      strictEqual((context as unknown as { depth: number }).depth, 0)
+    }
+
+    context = Context.merge(context, Context.make(A, 4)).pipe(
+      Context.add(B, 5),
+      Context.add(C, 6),
+      Context.add(A, 7)
+    )
+    strictEqual((context as unknown as { depth: number }).depth, 0)
+  })
+
+  it("keeps maxDepth when picking zero or one key", () => {
+    const source = Context.makeUnsafe(new Map([[A.key, 1]]), { maxDepth: 2 })
+    for (let context of [Context.pick()(source), Context.pick(A)(source)]) {
+      context = Context.add(context, B, 2).pipe(Context.add(C, 3))
+      strictEqual((context as unknown as { depth: number }).depth, 2)
+      context = Context.add(context, A, 4)
+      strictEqual((context as unknown as { depth: number }).depth, 0)
+    }
+  })
+
+  it("uses depth 8 by default, for invalid options, and after mergeAll", () => {
+    const contexts = [
+      Context.makeUnsafe(new Map()),
+      ...[NaN, -1, 1.5, Infinity].map((maxDepth) => Context.makeUnsafe(new Map(), { maxDepth })),
+      Context.mergeAll(
+        Context.makeUnsafe(new Map([[A.key, 1]]), { maxDepth: 2 }),
+        Context.makeUnsafe(new Map([[B.key, 2]]), { maxDepth: 32 })
+      )
+    ]
+    for (let context of contexts) {
+      for (let i = 0; i < 8; i++) {
+        context = Context.add(context, A, i)
+      }
+      strictEqual((context as unknown as { depth: number }).depth, 8)
+      context = Context.add(context, B, 8)
+      strictEqual((context as unknown as { depth: number }).depth, 0)
+    }
+  })
+
   it("flattens after repeated base fall-throughs", () => {
     const context = Context.make(A, 1).pipe(Context.add(B, 2))
     const impl = context as any
@@ -193,6 +250,9 @@ describe("Context", () => {
     assertTrue(impl._flat instanceof Map)
     strictEqual(impl.overlay, undefined)
     strictEqual(impl.depth, 0)
+    // The flattened context reads the former overlay entries from its base
+    strictEqual(Context.getUnsafe(context, B), 2)
+    assertTrue(Option.isNone(Context.getOption(context, C)))
 
     const added = Context.add(context, C, 3) as any
     strictEqual(added._flat, undefined)

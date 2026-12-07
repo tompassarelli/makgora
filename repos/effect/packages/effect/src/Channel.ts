@@ -7,6 +7,23 @@
  * higher-level modules instead. This module is useful when implementing stream
  * operators or specialized streaming workflows.
  *
+ * Every channel runs in a scope supplied by its consumer, called the channel
+ * scope. The run functions create that scope and close it before they return,
+ * however the channel ends: completion, failure, defect, an early stop by a
+ * downstream operator, or interruption. `toPull` and `toPullScoped` use the
+ * scope they are given and leave closing it to its owner. Operators that run
+ * inner channels, such as `flatMap` and `concat`, may give each inner channel
+ * a child scope that closes sooner.
+ *
+ * `acquireUseRelease`, `ensuring`, `onExit`, and `scoped` finalize when their
+ * channel ends on its own (completion, failure, or defect), before downstream
+ * observes that end. `callback`, `callbackArray`, `unwrap`, and
+ * `acquireRelease` register finalizers in the channel scope, so they run when
+ * that scope closes. A channel that is abandoned because a downstream operator
+ * stopped pulling from it is finalized no later than when its channel scope
+ * closes. Under `toPull`, that can be after the pull has returned its final
+ * result, so close the scope to release what the channel still holds.
+ *
  * @stability stable
  * @since 2.0.0
  */
@@ -22,7 +39,7 @@ import type * as Filter from "./Filter.ts"
 import type { LazyArg } from "./Function.ts"
 import { constant, constTrue, constVoid, dual, identity as identity_ } from "./Function.ts"
 import * as Count from "./internal/count.ts"
-import { ClockRef, endSpan, findRecoverableError } from "./internal/effect.ts"
+import { ClockRef, endSpan, findRecoverableError, ignoreCauseLogger } from "./internal/effect.ts"
 import { addSpanStackTrace } from "./internal/tracer.ts"
 import * as Iterable from "./Iterable.ts"
 import * as Latch from "./Latch.ts"
@@ -496,6 +513,12 @@ const asyncQueue = <A, E = never, R = never>(
 /**
  * Creates a `Channel` that interacts with a callback function using a queue.
  *
+ * **Details**
+ *
+ * The callback effect runs in the channel scope. Finalizers it registers, for
+ * example with `Effect.acquireRelease`, run when that scope closes, not when
+ * the queue ends.
+ *
  * **Example** (Creating channels from callbacks)
  *
  * ```ts import.meta.vitest
@@ -527,6 +550,12 @@ export const callback = <A, E = never, R = never>(
 
 /**
  * Creates a `Channel` that interacts with a callback function using a queue, emitting arrays.
+ *
+ * **Details**
+ *
+ * The callback effect runs in the channel scope. Finalizers it registers, for
+ * example with `Effect.acquireRelease`, run when that scope closes, not when
+ * the queue ends.
  *
  * **Example** (Creating array channels from callbacks)
  *
@@ -585,6 +614,10 @@ export const suspend = <OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>(
  * Acquisition is uninterruptible. If acquisition fails, `use` is not run and
  * `release` is not registered.
  *
+ * The finalizer runs when the channel ends on its own (completion, failure, or
+ * defect), before downstream observes that end. If a downstream operator stops
+ * pulling first, it runs no later than when the channel scope closes.
+ *
  * **Example** (Managing resources with acquire-use-release)
  *
  * ```ts import.meta.vitest
@@ -630,8 +663,9 @@ export const acquireUseRelease = <A, E, R, OutElem, OutErr, OutDone, InElem, InE
  * **Details**
  *
  * The release action runs when the channel scope closes and receives the scope
- * exit. If acquisition fails, no element is emitted and `release` is not
- * registered.
+ * exit. The channel scope is the scope supplied by whatever consumes this
+ * channel: a run function, `toPull`, or an enclosing operator. If acquisition
+ * fails, no element is emitted and `release` is not registered.
  *
  * **Example** (Managing resources with acquire-release)
  *
@@ -645,6 +679,8 @@ export const acquireUseRelease = <A, E, R, OutElem, OutErr, OutDone, InElem, InE
  * )
  * const observed = [await Effect.runPromise(Channel.runCollect(channel)), released] // => [["resource"], ["resource"]]
  * ```
+ *
+ * @see {@link acquireUseRelease} for releasing when the channel itself ends
  *
  * @stability stable
  * @category constructors
@@ -1782,8 +1818,9 @@ export const pullIntoWritableStream = <A, IE, E>(options: {
         withClose,
         (cause) => {
           if (Pull.isDoneCause(cause)) return Effect.void
-          options.onAbort?.(cause as Cause.Cause<IE | E>)
-          return Effect.promise(() => writer.abort(cause).catch(constVoid))
+          const reason = unwrapUpstreamFailure(cause) as Cause.Cause<IE | E>
+          options.onAbort?.(reason)
+          return Effect.promise(() => writer.abort(reason).catch(constVoid))
         }
       )
     },
@@ -6084,6 +6121,9 @@ export const orDie = <
  * **Details**
  *
  * Use the `log` option to emit the full {@link Cause} when the channel fails.
+ * Set `log: "Unhandled"` to read `References.UnhandledLogLevel` when the
+ * failure occurs; `undefined` disables logging. Minimum log level filtering
+ * still applies.
  *
  * **Gotchas**
  *
@@ -6098,14 +6138,14 @@ export const orDie = <
  */
 export const ignore: <
   Arg extends Channel<any, any, any, any, any, any, any> | {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   } | undefined = {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   }
 >(
   selfOrOptions: Arg,
   options?: {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   } | undefined
 ) => [Arg] extends
   [Channel<infer OutElem, infer _OutErr, infer OutDone, infer InElem, infer InErr, infer InDone, infer Env>]
@@ -6117,13 +6157,13 @@ export const ignore: <
     <OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>(
       self: Channel<OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>,
       options?: {
-        readonly log?: boolean | Severity | undefined
+        readonly log?: boolean | Severity | "Unhandled" | undefined
       } | undefined
     ): Channel<OutElem, never, OutDone | void, InElem, InErr, InDone, Env> => {
       if (!options?.log) {
         return catch_(self, () => empty)
       }
-      const logEffect = Effect.logWithLevel(options.log === true ? undefined : options.log)
+      const logEffect = ignoreCauseLogger(options.log)
       return catch_(
         tapCause(self, (cause) => Cause.hasFails(cause) ? logEffect(cause) : Effect.void),
         () => empty
@@ -6154,6 +6194,9 @@ const ignoreCause_ = <
  * **Details**
  *
  * Use the `log` option to emit the full {@link Cause} when the channel fails.
+ * Set `log: "Unhandled"` to read `References.UnhandledLogLevel` when the
+ * failure occurs; `undefined` disables logging. Minimum log level filtering
+ * still applies.
  *
  * @stability stable
  * @category error handling
@@ -6161,14 +6204,14 @@ const ignoreCause_ = <
  */
 export const ignoreCause: <
   Arg extends Channel<any, any, any, any, any, any, any> | {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   } | undefined = {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   }
 >(
   selfOrOptions: Arg,
   options?: {
-    readonly log?: boolean | Severity | undefined
+    readonly log?: boolean | Severity | "Unhandled" | undefined
   } | undefined
 ) => [Arg] extends
   [Channel<infer OutElem, infer _OutErr, infer OutDone, infer InElem, infer InErr, infer InDone, infer Env>]
@@ -6179,10 +6222,10 @@ export const ignoreCause: <
     (args) => isChannel(args[0]),
     <OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>(
       self: Channel<OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>,
-      options?: { readonly log?: boolean | Severity | undefined } | undefined
+      options?: { readonly log?: boolean | Severity | "Unhandled" | undefined } | undefined
     ): Channel<OutElem, never, OutDone | void, InElem, InErr, InDone, Env> => {
       if (!options?.log) return ignoreCause_(self)
-      const logEffect = Effect.logWithLevel(options.log === true ? undefined : options.log)
+      const logEffect = ignoreCauseLogger(options.log)
       return ignoreCause_(tapCause(self, (cause) => logEffect(cause)))
     }
   )
@@ -6753,7 +6796,7 @@ export const merge: {
             })
           )
         ),
-        Effect.forkIn(forkedScope)
+        Effect.forkIn(forkedScope, { startImmediately: true })
       )
     yield* runSide("left", left, Scope.forkUnsafe(forkedScope))
     yield* runSide("right", right, Scope.forkUnsafe(forkedScope))
@@ -7087,28 +7130,61 @@ export const pipeToOrFail: {
     that: Channel<OutElem2, OutErr2, OutDone2, OutElem, never, OutDone, Env2>
   ): Channel<OutElem2, OutErr | OutErr2, OutDone2, InElem, InErr, InDone, Env2 | Env> =>
     fromTransform((upstream, scope) =>
-      Effect.flatMap(toTransform(self)(upstream, scope), (upstream) => {
-        const upstreamPull = Effect.catchCause(
-          upstream,
-          (cause) => Pull.isDoneCause(cause) ? Effect.failCause(cause) : Effect.die(Cause.Done(cause))
-        ) as Pull.Pull<OutElem, never, OutDone>
-
-        return Effect.map(
-          toTransform(that)(upstreamPull, scope),
-          (pull) =>
-            Effect.catchDefect(
-              pull,
-              (defect) =>
-                Cause.isDone(defect) ? Effect.failCause(defect.value as Cause.Cause<OutErr>) : Effect.die(defect)
-            )
-        )
-      })
+      Effect.flatMap(toTransform(self)(upstream, scope), (upstream) =>
+        Effect.map(
+          toTransform(that)(upstreamFailureToDefect(upstream), scope),
+          restoreUpstreamFailure<OutElem2, OutErr | OutErr2 | Cause.Done<OutDone2>, Env2>
+        ))
     )
 )
+
+// Upstream failures are hidden from downstream error handlers by encoding them
+// as a `Die(Cause.Done(cause))` defect, which is unwrapped again once the
+// downstream has exited.
+const isUpstreamFailure = (
+  reason: Cause.Reason<unknown>
+): reason is Cause.Die & { readonly defect: Cause.Done<Cause.Cause<unknown>> } =>
+  reason._tag === "Die" && Cause.isDone(reason.defect) && Cause.isCause(reason.defect.value)
+
+/** @internal */
+export const hasUpstreamFailure = (cause: Cause.Cause<unknown>): boolean => cause.reasons.some(isUpstreamFailure)
+
+/** @internal */
+export const upstreamFailureToDefect = <A, E, Done, R>(
+  pull: Pull.Pull<A, E, Done, R>
+): Pull.Pull<A, never, Done, R> =>
+  Effect.catchCause(
+    pull,
+    (cause) => Pull.isDoneCause(cause) ? Effect.failCause(cause) : Effect.die(Cause.Done(cause))
+  ) as Pull.Pull<A, never, Done, R>
+
+/** @internal */
+export const unwrapUpstreamFailure = <E>(cause: Cause.Cause<E>): Cause.Cause<unknown> =>
+  hasUpstreamFailure(cause)
+    ? Cause.fromReasons(
+      cause.reasons.flatMap((reason) => isUpstreamFailure(reason) ? reason.defect.value.reasons : [reason])
+    )
+    : cause
+
+/**
+ * The type parameters are explicit because the restored error type includes
+ * the upstream error, which is not part of the input effect's type.
+ *
+ * @internal
+ */
+export const restoreUpstreamFailure = <A, E, R>(
+  effect: Effect.Effect<A, NoInfer<E>, R>
+): Effect.Effect<A, E, R> =>
+  Effect.catchCause(effect, (cause) => Effect.failCause(unwrapUpstreamFailure(cause) as Cause.Cause<E>))
 
 /**
  * Constructs a `Channel` from a scoped effect that will result in a
  * `Channel` if successful.
+ *
+ * **Details**
+ *
+ * The effect runs in the channel scope, so finalizers it registers run when
+ * that scope closes.
  *
  * **Example** (Unwrapping channel effects)
  *
@@ -7152,6 +7228,14 @@ export const unwrap = <OutElem, OutErr, OutDone, InElem, InErr, InDone, R2, E, R
 /**
  * Runs a channel with a scope provided for the duration of the channel
  * execution, removing the channel's `Scope` requirement.
+ *
+ * **Details**
+ *
+ * The provided scope closes when the channel ends on its own (completion,
+ * failure, or defect), before downstream observes that end. If a downstream
+ * operator stops pulling first, it closes no later than when the channel scope
+ * closes. It satisfies the `Scope` service requirement only; constructors that
+ * register finalizers in the channel scope, such as `callback`, keep using it.
  *
  * @stability stable
  * @category resource management
@@ -7474,6 +7558,12 @@ export const onError: {
  * Returns a channel with an exit-aware finalizer that is guaranteed to run once
  * the channel begins execution, whether it succeeds or fails.
  *
+ * **Details**
+ *
+ * The finalizer runs when the channel ends on its own (completion, failure, or
+ * defect), before downstream observes that end. If a downstream operator stops
+ * pulling first, it runs no later than when the channel scope closes.
+ *
  * **Example** (Running exit finalizers)
  *
  * ```ts import.meta.vitest
@@ -7624,6 +7714,12 @@ export const onEnd: {
 /**
  * Returns a channel with a finalizer effect that is guaranteed to run once the
  * channel begins execution, whether it succeeds or fails.
+ *
+ * **Details**
+ *
+ * The finalizer runs when the channel ends on its own (completion, failure, or
+ * defect), before downstream observes that end. If a downstream operator stops
+ * pulling first, it runs no later than when the channel scope closes.
  *
  * **Example** (Ensuring cleanup runs)
  *
@@ -8613,7 +8709,8 @@ export const runFoldEffect: {
  *
  * **Details**
  *
- * The effect requires a `Scope`. The returned pull should be consumed only
+ * The channel runs in the provided `Scope`, which the pull leaves open; close
+ * it to release any resources the channel still holds. Consume the pull only
  * while that scope remains open. Pulls are serialized so only one pull is
  * evaluated at a time.
  *
@@ -8665,6 +8762,11 @@ export const toPull: <OutElem, OutErr, OutDone, Env>(
 
 /**
  * Converts a channel to a Pull within an existing scope.
+ *
+ * **Details**
+ *
+ * The channel runs in the provided scope, which the pull leaves open; close it
+ * to release any resources the channel still holds.
  *
  * **Example** (Converting channels to scoped pulls)
  *

@@ -1,11 +1,10 @@
 /**
  * Runtime descriptors for MCP protocol adapters.
- *
- * @internal
  */
 import type { NonEmptyReadonlyArray } from "../../Array.ts"
 import * as Cause from "../../Cause.ts"
 import * as Context from "../../Context.ts"
+import * as SecureRandom from "../../crypto/SecureRandom.ts"
 import * as Effect from "../../Effect.ts"
 import type * as Headers from "../../http/Headers.ts"
 import { appendPreResponseHandlerUnsafe } from "../../http/HttpEffect.ts"
@@ -18,11 +17,13 @@ import * as Result from "../../Result.ts"
 import * as RpcGroup from "../../rpc/RpcGroup.ts"
 import type * as RpcMessage from "../../rpc/RpcMessage.ts"
 import type * as Scope from "../../Scope.ts"
+import type * as Types from "../../Types.ts"
 import type * as PublicMcpProtocol from "../McpProtocol.ts"
 import * as PublicMcpSchema from "../McpSchema.ts"
 import type * as McpCore from "./mcpCore.ts"
 import * as McpProtocol from "./mcpProtocol.ts"
 import * as McpProtocolRegistry from "./mcpProtocolRegistry.ts"
+import * as McpSkills from "./mcpSkills.ts"
 import * as McpStatefulRuntime from "./mcpStatefulRuntime.ts"
 
 const MCP_SESSION_ID_HEADER = "mcp-session-id"
@@ -60,6 +61,12 @@ const routingNameKey = (method: string): "name" | "uri" | undefined => {
   }
 }
 
+/**
+ * @internal
+ */
+export const jsonRpcError = (status: number, error: unknown, id: string | number | null = null) =>
+  HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id, error }, { status })
+
 const headerMismatch = (message: string): HttpProtocolSelection => ({
   _tag: "Rejected",
   status: 400,
@@ -96,11 +103,11 @@ type HttpProtocolSelection =
   | {
     readonly _tag: "Rejected"
     readonly status: 400 | 404
-    readonly error?: {
+    readonly error: {
       readonly code: number
       readonly message: string
       readonly data?: unknown
-    } | undefined
+    }
   }
 
 /**
@@ -125,6 +132,7 @@ export interface HandlerInstallationOptions {
   readonly getListChangeRevision?: () => number
   readonly subscribeServerNotifications: McpProtocol.HandlerInstallationContext["subscribeServerNotifications"]
   readonly sendNotification?: NonNullable<McpProtocol.HandlerInstallationContext["sendNotification"]>
+  readonly awaitClientEnd?: McpProtocol.HandlerInstallationContext["awaitClientEnd"]
   readonly markSubscriptionCancelled?: NonNullable<
     McpProtocol.HandlerInstallationContext["markSubscriptionCancelled"]
   >
@@ -138,6 +146,7 @@ export interface HandlerInstallationOptions {
     readonly websiteUrl?: string | undefined
     readonly icons?: ReadonlyArray<PublicMcpSchema.Icon> | undefined
     readonly extensions?: NonNullable<PublicMcpSchema.ServerCapabilities["extensions"]> | undefined
+    readonly cacheHints?: McpProtocol.CacheHints | undefined
   }
 }
 
@@ -159,6 +168,7 @@ export interface ServerRuntimeShape {
   readonly clientRpcs: McpProtocolRegistry.ProtocolRegistry<PublicMcpProtocol.AnyProtocolAdapter>["clientRpcs"]
   readonly selectProtocol: (offeredVersion: string) => PublicMcpProtocol.AnyProtocolAdapter
   readonly protocolForInternalTag: (tag: string) => PublicMcpProtocol.AnyProtocolAdapter
+  readonly methodForInternalTag: (tag: string) => string
   readonly routeClientRequest: (
     protocol: PublicMcpProtocol.AnyProtocolAdapter,
     request: RpcMessage.RequestEncoded
@@ -185,7 +195,8 @@ export interface ServerRuntimeShape {
     clientId: number,
     headers: Headers.Headers,
     notification: McpCore.ServerNotification,
-    fallbackLogLevel: LogLevel.LogLevel
+    fallbackLogLevel: LogLevel.LogLevel,
+    listChangeRevision: number | undefined
   ) => boolean
   readonly installHandlers: (
     options: HandlerInstallationOptions
@@ -236,7 +247,7 @@ export const make = Effect.fnUntraced(function*(
   const sessionTerminationListeners = new Set<(binding: RequestBinding) => Effect.Effect<void>>()
   const unsupportedProtocolVersion = (requested: string) => ({
     code: PublicMcpSchema.UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE,
-    message: `Unsupported protocol version '${requested}'`,
+    message: `Unsupported protocol version '${requested}'; supported versions: ${protocolVersions.join(", ")}`,
     data: { supported: protocolVersions, requested }
   })
   const selectHttpSession = (headers: Headers.Headers, isInitialize: boolean): HttpProtocolSelection => {
@@ -244,7 +255,15 @@ export const make = Effect.fnUntraced(function*(
     const sessionId = headers[MCP_SESSION_ID_HEADER]
     const binding = sessionId === undefined ? undefined : stateful?.resolveSessionId(sessionId)
     if (sessionId !== undefined && binding === undefined) {
-      return { _tag: "Rejected", status: 404 }
+      return {
+        _tag: "Rejected",
+        status: 404,
+        error: {
+          code: PublicMcpSchema.INVALID_REQUEST_ERROR_CODE,
+          message:
+            "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session"
+        }
+      }
     }
     if (!isInitialize && protocolVersion !== undefined) {
       if (!protocolVersions.includes(protocolVersion)) {
@@ -261,6 +280,8 @@ export const make = Effect.fnUntraced(function*(
     }
     return { _tag: "Accepted", binding, protocol: binding?.protocol }
   }
+  const isStatelessVersion = (headers: Headers.Headers) =>
+    statelessProtocol !== undefined && headers[MCP_PROTOCOL_VERSION_HEADER] === statelessProtocol.protocolVersion
   const selectHttpProtocol = (headers: Headers.Headers, input: unknown): HttpProtocolSelection => {
     const protocolVersion = headers[MCP_PROTOCOL_VERSION_HEADER]
     const inputRecord = asRecord(input)
@@ -327,6 +348,7 @@ export const make = Effect.fnUntraced(function*(
     clientRpcs: registry.clientRpcs,
     selectProtocol: registry.select,
     protocolForInternalTag: registry.protocolForInternalTag,
+    methodForInternalTag: registry.methodForInternalTag,
     routeClientRequest: registry.routeClientRequest,
     prepareRequest: Effect.fnUntraced(function*(clientId, headers, request) {
       const metadata = asRecord(request.payload)?._meta
@@ -389,18 +411,17 @@ export const make = Effect.fnUntraced(function*(
         _tag: "Rejected",
         response: error === undefined
           ? HttpServerResponse.empty({ status })
-          : HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id, error }, { status })
+          : jsonRpcError(status, error, id)
       })
       if (Result.isFailure(parsed)) {
         const version = headers[MCP_PROTOCOL_VERSION_HEADER]
         if (version !== undefined && !protocolVersions.includes(version)) {
           return reject(400, unsupportedProtocolVersion(version))
         }
-        const admission = selectHttpProtocol(headers, undefined)
         // Session and protocol-header errors take precedence over parse errors.
-        return admission._tag === "Rejected" &&
-            (admission.error === undefined || admission.error.code === PublicMcpSchema.HEADER_MISMATCH_ERROR_CODE)
-          ? reject(admission.status, admission.error)
+        const selection = isStatelessVersion(headers) ? undefined : selectHttpSession(headers, false)
+        return selection?._tag === "Rejected"
+          ? reject(selection.status, selection.error)
           : reject(200, new PublicMcpSchema.ParseError({ message: "Parse error" }))
       }
       const input = parsed.success
@@ -408,14 +429,22 @@ export const make = Effect.fnUntraced(function*(
         if (input.length === 0) {
           return reject(400, new PublicMcpSchema.InvalidRequest({ message: "Invalid Request" }))
         }
-        const admission = selectHttpProtocol(headers, input)
+        const admission = selectHttpSession(headers, false)
+        if (admission._tag === "Rejected") {
+          return reject(admission.status, admission.error)
+        }
         if (
-          admission._tag === "Rejected" ||
+          isStatelessVersion(headers) ||
           input.some(hasRequestProtocolVersion) ||
           input.some((message) => Predicate.hasProperty(message, "method") && message.method === "initialize") ||
           admission.binding?.protocol.runtime.transport.jsonRpc.acceptsBatches !== true
         ) {
-          return reject(400)
+          return reject(
+            400,
+            new PublicMcpSchema.InvalidRequest({
+              message: "JSON-RPC batches are not supported; send each message in its own POST request"
+            })
+          )
         }
         return {
           _tag: "Accepted",
@@ -486,7 +515,7 @@ export const make = Effect.fnUntraced(function*(
         }
         const selection = selectHttpSession(headers, false)
         if (selection._tag === "Rejected") {
-          return Effect.succeed(HttpServerResponse.empty({ status: selection.status }))
+          return Effect.succeed(jsonRpcError(selection.status, selection.error))
         }
         const binding = selection.binding!
         stateful!.terminateSession(sessionId)
@@ -506,13 +535,14 @@ export const make = Effect.fnUntraced(function*(
           })
       ),
     deliveryClientIds: () => stateful?.initializedClientIds() ?? [],
-    canDeliver: (clientId, headers, notification, fallback) =>
-      stateful?.canDeliver(clientId, headers, notification, fallback) ?? true,
+    canDeliver: (clientId, headers, notification, fallback, listChangeRevision) =>
+      stateful?.canDeliver(clientId, headers, notification, fallback, listChangeRevision) ?? true,
     installHandlers: Effect.fnUntraced(function*(options) {
       const contextMap = new Map<string, unknown>()
       const installationContext: McpProtocol.HandlerInstallationContext = {
         subscribeServerNotifications: options.subscribeServerNotifications,
         getListChangeRevision: options.getListChangeRevision,
+        awaitClientEnd: options.awaitClientEnd,
         ...(options.sendNotification === undefined ? {} : { sendNotification: options.sendNotification }),
         ...(options.markSubscriptionCancelled === undefined
           ? {}
@@ -539,16 +569,17 @@ export const make = Effect.fnUntraced(function*(
             const presence = yield* options.core.registrationPresence
             return yield* Effect.withFiber((fiber) => {
               const httpRequest = Context.getOrUndefined(fiber.context, HttpServerRequest.HttpServerRequest)
-              const capabilities: McpCore.CanonicalServerCapabilities = {
+              const capabilities: Types.Mutable<McpCore.CanonicalServerCapabilities> = {
                 completions: true,
                 logging: true,
                 ...(presence.tools ? { tools: { listChanged: true } } : {}),
                 ...(presence.resources
                   ? { resources: { listChanged: true, subscribe: httpRequest === undefined } }
                   : {}),
-                ...(presence.prompts ? { prompts: { listChanged: true } } : {}),
-                ...(options.serverInfo.extensions ? { extensions: options.serverInfo.extensions } : {})
+                ...(presence.prompts ? { prompts: { listChanged: true } } : {})
               }
+              const extensions = McpSkills.declareExtension(options.serverInfo.extensions, presence.skills)
+              if (extensions !== undefined) capabilities.extensions = extensions
               const initializePayload = PublicMcpSchema.Initialize.payloadSchema.make({
                 protocolVersion,
                 capabilities: profile.clientCapabilities,
@@ -561,10 +592,11 @@ export const make = Effect.fnUntraced(function*(
                 protocol: protocol as PublicMcpProtocol.ProtocolAdapter,
                 supportsResourceSubscriptions: httpRequest === undefined &&
                   capabilities.resources?.subscribe === true,
-                logLevel: options.defaultLogLevel
+                logLevel: options.defaultLogLevel,
+                listChangeRevision: options.getListChangeRevision?.() ?? 0
               }
               if (httpRequest !== undefined) {
-                const sessionId = crypto.randomUUID()
+                const sessionId = SecureRandom.uuidV4Unsafe()
                 stateful.registerHttp(sessionId, registration)
                 appendPreResponseHandlerUnsafe(
                   fiber.context,
