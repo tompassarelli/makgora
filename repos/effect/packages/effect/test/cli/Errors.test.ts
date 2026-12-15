@@ -6,11 +6,11 @@ import { toImpl } from "effect/cli/internal/command"
 import * as Lexer from "effect/cli/internal/lexer"
 import * as Parser from "effect/cli/internal/parser"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
-import * as MockTerminal from "./services/MockTerminal.ts"
+import { TestTerminal } from "effect/testing"
 
 const FileSystemLayer = FileSystem.layerNoop({})
 const PathLayer = Path.layer
-const TerminalLayer = MockTerminal.layer
+const TerminalLayer = TestTerminal.layer()
 const SpawnerLayer = Layer.succeed(
   ChildProcessSpawner.ChildProcessSpawner,
   ChildProcessSpawner.make(() => Effect.die("Not implemented"))
@@ -444,6 +444,14 @@ describe("Command errors", () => {
 
       assert.strictEqual(single.message, `Unexpected positional argument: "extra"`)
       assert.strictEqual(multiple.message, `Unexpected positional arguments: "first", "second"`)
+    })
+  })
+
+  describe("userMessage", () => {
+    it("getUserMessage reads UserError messages and ignores values without the annotation", () => {
+      assert.strictEqual(CliError.getUserMessage(new CliError.UserError({ cause: "failed" })), "failed")
+      assert.isUndefined(CliError.getUserMessage({ userMessage: "nope" }))
+      assert.isUndefined(CliError.getUserMessage(new Error("nope")))
     })
   })
 })

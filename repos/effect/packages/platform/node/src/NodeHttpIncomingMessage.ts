@@ -13,6 +13,8 @@
  * @since 4.0.0
  */
 import * as Effect from "effect/Effect"
+import * as Equal from "effect/Equal"
+import * as Hash from "effect/Hash"
 import * as Headers from "effect/http/Headers"
 import * as IncomingMessage from "effect/http/HttpIncomingMessage"
 import * as UrlParams from "effect/http/UrlParams"
@@ -21,9 +23,12 @@ import * as Option from "effect/Option"
 import type * as Schema from "effect/Schema"
 import type * as Stream from "effect/Stream"
 import type * as Http from "node:http"
+import type { Readable } from "node:stream"
 import * as NodeStream from "./NodeStream.ts"
 
 const textDecoder = new TextDecoder()
+
+const formDecoder = new TextDecoder("utf-8", { ignoreBOM: true })
 
 /**
  * Adapts a Node `IncomingMessage` to Effect HTTP incoming messages.
@@ -69,6 +74,15 @@ export abstract class NodeHttpIncomingMessage<E> extends Inspectable.Class
     this.remoteAddressOverride = remoteAddressOverride
   }
 
+  // Structural hashing would evaluate the `*Unsafe` body getters, which can throw.
+  [Hash.symbol](): number {
+    return Hash.random(this)
+  }
+
+  [Equal.symbol](that: unknown): boolean {
+    return this === that
+  }
+
   get headers() {
     return Headers.fromInput(this.source.headers as any)
   }
@@ -103,16 +117,25 @@ export abstract class NodeHttpIncomingMessage<E> extends Inspectable.Class
   }
 
   get urlParamsBody(): Effect.Effect<UrlParams.UrlParams, E> {
-    return Effect.flatMap(this.text, (_) =>
+    return Effect.flatMap(this.arrayBuffer, (bytes) =>
       Effect.try({
-        try: () => UrlParams.fromInput(new URLSearchParams(_)),
+        // A leading "?" is form data; URLSearchParams would drop it as a query prefix.
+        try: () => UrlParams.fromInput(new URLSearchParams(formDecoder.decode(bytes).replace(/^\?/, "%3F"))),
         catch: this.onError
       }))
   }
 
+  /**
+   * The readable the body is read from, `source` unless a subclass reads the
+   * body from elsewhere.
+   */
+  protected get bodySource(): Readable {
+    return this.source
+  }
+
   get stream(): Stream.Stream<Uint8Array, E> {
     return NodeStream.fromReadable({
-      evaluate: () => this.source,
+      evaluate: () => this.bodySource,
       onError: this.onError,
       closeOnDone: this.closeOnDone
     })
@@ -124,7 +147,7 @@ export abstract class NodeHttpIncomingMessage<E> extends Inspectable.Class
       return this.arrayBufferEffect
     }
     this.arrayBufferEffect = Effect.withFiber((fiber) =>
-      NodeStream.toArrayBuffer(() => this.source, {
+      NodeStream.toArrayBuffer(() => this.bodySource, {
         onError: this.onError,
         destroyOnOverflow: this.destroyOnOverflow,
         maxBytes: fiber.getRef(IncomingMessage.MaxBodySize)

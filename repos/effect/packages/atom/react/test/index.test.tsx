@@ -18,6 +18,7 @@ import {
   HydrationBoundary,
   RegistryContext,
   RegistryProvider,
+  useAtom,
   useAtomRef,
   useAtomSuspense,
   useAtomValue
@@ -128,6 +129,47 @@ describe("atom-react", { concurrent: false }, () => {
       render(<TestComponent />)
 
       expect(screen.getByTestId("value")).toHaveTextContent("20")
+    })
+
+    test("initializing an atom that sets another atom does not update other components during render", () => {
+      const count = Atom.make(0)
+      const resource = Atom.make((get) =>
+        Effect.sync(() => {
+          get.set(count, 1)
+          return "ready"
+        })
+      )
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {})
+
+      function Observer() {
+        return <div data-testid="count">{useAtomValue(count)}</div>
+      }
+      function Initializer() {
+        const result = useAtomValue(resource)
+        return <div data-testid="resource">{AsyncResult.getOrElse(result, () => "")}</div>
+      }
+
+      try {
+        const { rerender } = render(
+          <RegistryContext.Provider value={registry}>
+            <Observer />
+          </RegistryContext.Provider>
+        )
+        assert.strictEqual(screen.getByTestId("count").textContent, "0")
+
+        rerender(
+          <RegistryContext.Provider value={registry}>
+            <Observer />
+            <Initializer />
+          </RegistryContext.Provider>
+        )
+
+        assert.strictEqual(screen.getByTestId("count").textContent, "1")
+        assert.strictEqual(screen.getByTestId("resource").textContent, "ready")
+        assert.deepStrictEqual(errors.mock.calls, [])
+      } finally {
+        errors.mockRestore()
+      }
     })
 
     test("suspense success", () => {
@@ -317,6 +359,50 @@ describe("atom-react", { concurrent: false }, () => {
       await waitFor(() => {
         expect(screen.getByTestId("value")).toHaveTextContent("1")
       })
+    })
+  })
+
+  describe("RegistryProvider", () => {
+    test("keeps the registry live while hidden by Activity", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      try {
+        const count = Atom.keepAlive(Atom.make(0))
+        let provided: AtomRegistry.AtomRegistry | undefined
+        const errors: Array<string> = []
+
+        function Counter() {
+          provided = React.useContext(RegistryContext)
+          const [value, setValue] = useAtom(count)
+          return <button onClick={() => setValue(value + 1)}>count:{value}</button>
+        }
+
+        const tree = (
+          <RegistryProvider>
+            <Counter />
+          </RegistryProvider>
+        )
+        function App({ mode }: { readonly mode: "visible" | "hidden" }) {
+          return (
+            <ErrorBoundary fallback={null} onError={(error) => errors.push(String(error))}>
+              <React.Activity mode={mode}>{tree}</React.Activity>
+            </ErrorBoundary>
+          )
+        }
+
+        const { container, rerender, unmount } = render(<App mode="visible" />)
+        act(() => screen.getByRole("button").click())
+        rerender(<App mode="hidden" />)
+        act(() => vi.advanceTimersByTime(600))
+        rerender(<App mode="visible" />)
+        assert.deepStrictEqual(errors, [])
+        assert.strictEqual(container.textContent, "count:1")
+
+        unmount()
+        act(() => vi.advanceTimersByTime(600))
+        assert.throws(() => provided!.get(count), /registry is disposed/)
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 

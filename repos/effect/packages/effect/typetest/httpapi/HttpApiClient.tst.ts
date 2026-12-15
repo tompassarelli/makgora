@@ -1,5 +1,5 @@
 /** @effect-diagnostics missingEffectContext:skip-file */
-import { Effect, hole, Schema, type Stream } from "effect"
+import { Context, Effect, hole, Layer, Schema, type Stream } from "effect"
 import type * as Sse from "effect/encoding/Sse"
 import { FetchHttpClient, HttpClient, type HttpClientError, type HttpClientResponse } from "effect/http"
 import {
@@ -545,6 +545,68 @@ describe("HttpApiClient", () => {
         >
       >()
     })
+
+    it("infers services from streaming payloads with constraint-only schemas", () => {
+      type Item = { readonly n: number }
+
+      const Item = hole<Schema.ConstraintCodec<Item, Item, never, "ItemEncoding">>()
+      const Api = HttpApi.make("Api")
+        .add(
+          HttpApiGroup.make("group")
+            .add(
+              HttpApiEndpoint.post("ndjson", "/ndjson", {
+                disableCodecs: true,
+                payload: HttpApiSchema.StreamNdjson({ schema: Item })
+              })
+            )
+        )
+      const client = Effect.runSync(
+        HttpApiClient.make(Api).pipe(Effect.provide(FetchHttpClient.layer))
+      )
+
+      expect(client.group.ndjson({ payload: hole<Stream.Stream<Item, "ItemError", "ItemSource">>() })).type.toBe<
+        Effect.Effect<
+          void,
+          HttpClientError.HttpClientError | Schema.SchemaError,
+          "ItemSource" | "ItemEncoding"
+        >
+      >()
+    })
+
+    it("infers payload services only from the payload argument", () => {
+      type Item = { readonly n: number }
+
+      const Item = hole<Schema.Codec<Item, Item, never, "ItemEncoding">>()
+      const Api = HttpApi.make("Api")
+        .add(
+          HttpApiGroup.make("group")
+            .add(
+              HttpApiEndpoint.get("a", "/a", {
+                success: Schema.String
+              }),
+              HttpApiEndpoint.post("ndjson", "/ndjson", {
+                payload: HttpApiSchema.StreamNdjson({ schema: Item })
+              })
+            )
+        )
+      const client = Effect.runSync(
+        HttpApiClient.make(Api).pipe(Effect.provide(FetchHttpClient.layer))
+      )
+
+      expect(
+        Effect.all([
+          client.group.a(),
+          client.group.ndjson({ payload: hole<Stream.Stream<Item, "ItemError", "ItemSource">>() })
+        ])
+      ).type.toBe<
+        Effect.Effect<
+          [string, void],
+          HttpClientError.HttpClientError | Schema.SchemaError,
+          "ItemSource" | "ItemEncoding"
+        >
+      >()
+      expect<Effect.Services<ReturnType<typeof client.group.a>>>().type.toBe<never>()
+    })
   })
 
   describe("success", () => {
@@ -926,6 +988,38 @@ describe("HttpApiClient", () => {
       >()
     })
 
+    it("returns either an upgrade or an ordinary success for mixed Upgrade successes", () => {
+      const Api = HttpApi.make("Api")
+        .add(
+          HttpApiGroup.make("group")
+            .add(
+              HttpApiEndpoint.post("a", "/a", {
+                success: [
+                  HttpApiSchema.Upgrade({ protocol: "tcp", headers: { "x-id": Schema.String } }),
+                  Schema.String
+                ]
+              })
+            )
+        )
+      const client = Effect.runSync(
+        HttpApiClient.make(Api).pipe(Effect.provide(FetchHttpClient.layer))
+      )
+
+      expect(client.group.a()).type.toBe<
+        Effect.Effect<
+          HttpApiClient.Upgraded<{ readonly "x-id": string }> | string,
+          HttpClientError.HttpClientError | Schema.SchemaError
+        >
+      >()
+
+      const result = hole<HttpApiClient.Upgraded<{ readonly "x-id": string }> | string>()
+      if (HttpApiClient.isUpgraded(result)) {
+        expect(result).type.toBe<HttpApiClient.Upgraded<{ readonly "x-id": string }>>()
+      } else {
+        expect(result).type.toBe<string>()
+      }
+    })
+
     it("returns decoded streams for StreamUint8Array successes", () => {
       const Api = HttpApi.make("Api")
         .add(
@@ -1065,6 +1159,62 @@ describe("HttpApiClient", () => {
           | Schema.SchemaError
         >
       >()
+    })
+  })
+
+  describe("decodeResponse", () => {
+    const Success = hole<Schema.Codec<{ readonly a: number }, unknown, "SuccessDecoding", never>>()
+    const Error = hole<Schema.Codec<{ readonly b: string }, unknown, "ErrorDecoding", never>>()
+    const Api = HttpApi.make("Api")
+      .add(
+        HttpApiGroup.make("group")
+          .add(
+            HttpApiEndpoint.get("a", "/a", { success: Success, error: Error })
+          )
+      )
+
+    it("infers the decoded endpoint success, errors and services", () => {
+      const decode = HttpApiClient.decodeResponse(Api, { group: "group", endpoint: "a" })
+      const response = hole<HttpClientResponse.HttpClientResponse>()
+
+      expect(decode(response)).type.toBe<
+        Effect.Effect<
+          { readonly a: number },
+          { readonly b: string } | HttpClientError.HttpClientError | Schema.SchemaError,
+          "SuccessDecoding" | "ErrorDecoding"
+        >
+      >()
+      expect(decode).type.toBeCallableWith(response, { sseOptions: hole<Sse.DecodeOptions>() })
+    })
+
+    it("requires the decoding services of middleware error schemas but not client middleware", () => {
+      class ClientError extends Schema.TaggedError<ClientError>()("ClientError", {}) {}
+      class Middleware extends HttpApiMiddleware.Service<Middleware, {
+        clientError: ClientError
+      }>()("Middleware", {
+        error: hole<Schema.Codec<{ readonly c: string }, unknown, "MiddlewareErrorDecoding", never>>(),
+        requiredForClient: true
+      }) {}
+      const Api = HttpApi.make("Api")
+        .add(
+          HttpApiGroup.make("group")
+            .add(
+              HttpApiEndpoint.get("a", "/a", { success: Success, error: Error }).middleware(Middleware)
+            )
+        )
+      const decode = HttpApiClient.decodeResponse(Api, { group: "group", endpoint: "a" })
+
+      expect(decode(hole<HttpClientResponse.HttpClientResponse>())).type.toBe<
+        Effect.Effect<
+          { readonly a: number },
+          { readonly b: string } | { readonly c: string } | HttpClientError.HttpClientError | Schema.SchemaError,
+          "SuccessDecoding" | "ErrorDecoding" | "MiddlewareErrorDecoding"
+        >
+      >()
+    })
+
+    it("rejects unknown endpoint identifiers", () => {
+      expect(HttpApiClient.decodeResponse).type.not.toBeCallableWith(Api, { group: "group", endpoint: "missing" })
     })
   })
 
@@ -1414,6 +1564,35 @@ describe("HttpApiClient", () => {
           string,
           CustomClientError | HttpClientError.HttpClientError | Schema.SchemaError,
           CustomService
+        >
+      >()
+    })
+  })
+
+  describe("fromGroup", () => {
+    it("requires HttpClient when building a service and only the service when calling it", () => {
+      const Users = HttpApiGroup.make("users").add(
+        HttpApiEndpoint.get("getUser", "/users/:id", {
+          params: { id: Schema.String },
+          success: Schema.Struct({ id: Schema.String })
+        })
+      )
+
+      class UsersClient extends Context.Service<UsersClient>()("UsersClient", {
+        make: HttpApiClient.fromGroup(Users)
+      }) {}
+
+      expect(Layer.effect(UsersClient, UsersClient.make)).type.toBe<
+        Layer.Layer<UsersClient, never, HttpClient.HttpClient>
+      >()
+      expect(HttpApiClient.fromGroup).type.not.toBeCallableWith(Users, {
+        transformResponse: () => Effect.fail("offline" as const)
+      })
+      expect(Effect.flatMap(UsersClient, (users) => users.getUser({ params: { id: "1" } }))).type.toBe<
+        Effect.Effect<
+          { readonly id: string },
+          HttpClientError.HttpClientError | Schema.SchemaError,
+          UsersClient
         >
       >()
     })

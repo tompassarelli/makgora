@@ -20,22 +20,28 @@ import type * as Vitest from "../index.ts"
 
 const getCurrentSuite = V.TestRunner.getCurrentSuite
 
-const runPromise: <E, A>(
-  _: Effect.Effect<A, E, never>,
-  ctx?: Pick<V.TestContext, "signal"> | undefined
-) => Promise<A> = Effect.fnUntraced(function*<E, A>(
+const runPromise = <E, A>(
   effect: Effect.Effect<A, E>,
-  _ctx?: Pick<Vitest.TestContext, "signal">
-) {
-  const exit = yield* Effect.exit(effect)
-  if (Exit.isFailure(exit)) {
-    const errors = Cause.prettyErrors(exit.cause)
-    for (let i = 0; i < errors.length; i++) {
-      yield* Effect.logError(errors[i])
-    }
-  }
-  return yield* exit
-}, (effect, _, ctx) => Effect.runPromise(effect, { signal: ctx?.signal }))
+  ctx?: Pick<V.TestContext, "signal">
+): Promise<A> =>
+  Effect.runPromise(
+    // Only the test is interruptible: once the signal aborts, the fiber stops
+    // at its next interruptible step, which would skip reporting the defects
+    // raised by finalizers.
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        const exit = yield* Effect.exit(restore(effect))
+        if (Exit.isFailure(exit)) {
+          const errors = Cause.prettyErrors(exit.cause)
+          for (let i = 0; i < errors.length; i++) {
+            yield* Effect.logError(errors[i])
+          }
+        }
+        return yield* exit
+      })
+    ),
+    { signal: ctx?.signal }
+  )
 
 const settleOnAbort = <A>(ctx: Vitest.TestContext, promise: Promise<A>) => {
   // Vitest stops awaiting the promise once the signal aborts (timeout or
@@ -45,7 +51,7 @@ const settleOnAbort = <A>(ctx: Vitest.TestContext, promise: Promise<A>) => {
   ctx.signal.addEventListener("abort", onAbort, { once: true })
   const cleanup = () => ctx.signal.removeEventListener("abort", onAbort)
   promise.then(cleanup, cleanup)
-  // A retry after a timed-out attempt reuses the aborted signal, so no event fires.
+  // Before Vitest 5.1.1, timeout retries reused an aborted signal without firing another abort event.
   if (ctx.signal.aborted) onAbort()
   return promise
 }
@@ -225,6 +231,11 @@ const collectTasks = (tasks: ReadonlyArray<CollectedTask>, acc: Array<V.TestCont
   return acc
 }
 
+const runsMoreThanOnce = (task: V.TestContext["task"]) => {
+  const retry = typeof task.retry === "number" ? task.retry : task.retry?.count
+  return (retry ?? 0) > 0 || (task.repeats ?? 0) > 0
+}
+
 const registerProp = <ExtraContext, A>(
   it: V.TestAPI<ExtraContext>,
   name: string,
@@ -308,7 +319,10 @@ const makeLayer = <ExtraContext>(it: V.TestAPI<ExtraContext>) =>
     readonly memoMap?: Layer.MemoMap
     readonly timeout?: Duration.Input
     readonly excludeTestServices?: boolean
-  }
+    readonly buildPerTest?: boolean
+  },
+  // Whether an enclosing block is built per test, after the `beforeAll` hooks of nested suites.
+  parentPerTest = false
 ): {
   (f: (it: Vitest.Vitest.MethodsNonLive<R, ExtraContext>) => void): void
   (
@@ -331,8 +345,60 @@ const makeLayer = <ExtraContext>(it: V.TestAPI<ExtraContext>) =>
     ? layer_ as Layer.Layer<R, E>
     : Layer.provideMerge(layer_, TestEnv)
   const memoMap = options?.memoMap ?? Effect.runSync(Layer.makeMemoMap)
+  const buildPerTest = options?.buildPerTest ?? false
+  const suiteOptions = options?.concurrent === undefined ? {} : { concurrent: options.concurrent }
+  const timeout = hookTimeout(options?.timeout)
+  // Memoized even when the layer is not, so nested blocks reuse the services
+  // through the memo map, which keeps them open until every block has closed.
+  const blockLayer = buildPerTest
+    ? withTestEnv
+    : Layer.fromBuildMemo((memoMap, scope) => Layer.buildWithMemoMap(withTestEnv, memoMap, scope))
+
+  const makeBlockMethods = (
+    provide: <A, E>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E>,
+    perTest: boolean
+  ): Vitest.Vitest.MethodsNonLive<R, ExtraContext> =>
+    makeItProxy(it, {
+      effect: makeTester<R | Scope.Scope, ExtraContext>((effect) => provide(Effect.scoped(effect)), it),
+      prop: makeProp<ExtraContext>(it),
+      flakyTest,
+      layer<R2, E2>(nestedLayer: Layer.Layer<R2, E2, R>, nestedOptions?: {
+        readonly concurrent?: boolean
+        readonly timeout?: Duration.Input
+        readonly buildPerTest?: boolean
+      }) {
+        return makeLayer(it)(Layer.provideMerge(nestedLayer, blockLayer), {
+          ...nestedOptions,
+          memoMap: Layer.forkMemoMapUnsafe(memoMap),
+          excludeTestServices,
+          // The services of a per-test block only exist during a test, so
+          // blocks nested in it are built per test as well.
+          buildPerTest: buildPerTest || nestedOptions?.buildPerTest === true
+        }, perTest)
+      }
+    })
+
+  if (buildPerTest) {
+    // Each test builds into its own fork of the memo map, so it reuses the
+    // services of enclosing blocks and releases the rest when it finishes.
+    const methods = makeBlockMethods(
+      (effect) =>
+        Effect.scopedWith((scope) =>
+          Layer.buildWithMemoMap(withTestEnv, Layer.forkMemoMapUnsafe(memoMap), scope).pipe(
+            Effect.orDie,
+            Effect.flatMap((context) => Effect.provide(effect, context))
+          )
+        ),
+      true
+    )
+    if (args.length === 1) {
+      return args[0](methods)
+    }
+    return V.describe(args[0], suiteOptions, () => args[1](methods))
+  }
+
   const scope = Effect.runSync(Scope.make())
-  const contextEffect = Layer.buildWithMemoMap(withTestEnv, memoMap, scope).pipe(
+  const contextEffect = Layer.buildWithMemoMap(blockLayer, memoMap, scope).pipe(
     Effect.orDie,
     Effect.cached,
     Effect.runSync
@@ -346,79 +412,75 @@ const makeLayer = <ExtraContext>(it: V.TestAPI<ExtraContext>) =>
     // Layer cleanup must outlive the last test's already-aborted signal.
     return runPromise(Scope.close(scope, Exit.void))
   }
+  const provide = <A, E>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(contextEffect, (context) => Effect.provide(effect, context))
 
-  const methods: Vitest.Vitest.MethodsNonLive<R, ExtraContext> = makeItProxy(it, {
-    effect: makeTester<R | Scope.Scope, ExtraContext>(
-      (effect) =>
-        Effect.flatMap(contextEffect, (context) =>
-          effect.pipe(
-            Effect.scoped,
-            Effect.provide(context)
-          )),
-      it
-    ),
-    prop: makeProp<ExtraContext>(it),
-    flakyTest,
-    layer<R2, E2>(nestedLayer: Layer.Layer<R2, E2, R>, options?: {
-      readonly concurrent?: boolean
-      readonly timeout?: Duration.Input
-    }) {
-      return makeLayer(it)(Layer.provideMerge(nestedLayer, withTestEnv), {
-        ...options,
-        memoMap: Layer.forkMemoMapUnsafe(memoMap),
-        excludeTestServices
-      })
-    }
-  })
+  // `aroundEach` hooks nest in registration order whatever `sequence.hooks`
+  // is, so blocks registered later are built after this one, each within its
+  // own timeout.
+  const aroundEach = (inBlock: (task: V.TestContext["task"]) => boolean, release: () => Promise<void> | undefined) =>
+    V.aroundEach(
+      // Destructured so Vitest can parse the hook once the suite defines fixtures.
+      async (runTest, { signal, task }) => {
+        if (!inBlock(task)) {
+          return runTest()
+        }
+        await runPromise(Effect.asVoid(contextEffect), { signal })
+        await runTest()
+        await release()
+      },
+      timeout
+    )
 
   if (args.length === 1) {
     const currentSuite = getCurrentSuite()
     const previousTasks = new Set(currentSuite.tasks)
+    let blockTasks = new Set<unknown>()
+    let releaseAfterLastTest = false
+    let remaining = 0
 
-    args[0](methods)
-
-    const blockTasks = collectTasks(
-      currentSuite.tasks.filter((task) => !previousTasks.has(task)) as ReadonlyArray<CollectedTask>
-    )
-    if (blockTasks.length === 0) {
-      V.afterAll(() => closeScope(), hookTimeout(options?.timeout))
-      return
-    }
-
-    const blockTaskSet = new Set(blockTasks)
-    let remaining = blockTasks.length
-
-    V.beforeEach(
-      // Destructured so Vitest can parse the hook once the suite defines fixtures.
-      ({ onTestFinished, signal, task }) => {
-        if (!blockTaskSet.has(task)) {
-          return
-        }
-        onTestFinished(() => {
-          remaining--
-          if (remaining === 0) {
-            return closeScope()
+    // Registered before the nested blocks' hooks, so they are acquired after
+    // this block and released before it.
+    aroundEach(
+      (task) => {
+        // Nested suites are matched through the tests' suites, as they are
+        // collected after this block returns.
+        for (
+          let current: { readonly suite?: V.RunnerTestSuite | undefined } | undefined = task;
+          current !== undefined;
+          current = current.suite
+        ) {
+          if (blockTasks.has(current)) {
+            return true
           }
-        })
-        return runPromise(Effect.asVoid(contextEffect), { signal })
+        }
+        return false
       },
-      hookTimeout(options?.timeout)
+      () => releaseAfterLastTest && --remaining === 0 ? closeScope() : undefined
     )
-    V.afterAll(() => closeScope(), hookTimeout(options?.timeout))
+    V.afterAll(() => closeScope(), timeout)
+
+    args[0](makeBlockMethods(provide, true))
+
+    const added = currentSuite.tasks.filter((task) => !previousTasks.has(task))
+    blockTasks = new Set(added.map((task) => task.type === "collector" ? task.suite : task))
+    const tests = collectTasks(added as ReadonlyArray<CollectedTask>)
+    // Vitest runs hooks once per retry and repeat attempt, so a test's last
+    // attempt cannot be counted, and nested suites end after the last test.
+    // Such blocks are released by `afterAll`.
+    releaseAfterLastTest = added.every((task) => task.type === "test") && !tests.some(runsMoreThanOnce)
+    remaining = tests.length
     return
   }
 
-  const suiteOptions = options?.concurrent === undefined ? {} : { concurrent: options.concurrent }
   return V.describe(args[0], suiteOptions, () => {
-    V.beforeAll(
-      () => runPromise(Effect.asVoid(contextEffect)),
-      hookTimeout(options?.timeout)
-    )
-    V.afterAll(
-      () => closeScope(),
-      hookTimeout(options?.timeout)
-    )
-    return args[1](methods)
+    if (parentPerTest) {
+      aroundEach(() => true, () => undefined)
+    } else {
+      V.beforeAll(() => runPromise(Effect.asVoid(contextEffect)), timeout)
+    }
+    V.afterAll(() => closeScope(), timeout)
+    return args[1](makeBlockMethods(provide, parentPerTest))
   })
 }
 

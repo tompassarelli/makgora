@@ -2,6 +2,7 @@ import { PgClient } from "@effect/sql-pg"
 import { assert, it } from "@effect/vitest"
 import { Deferred, Effect, Fiber, Layer, Option, Redacted } from "effect"
 import * as SqlEventJournalSharedTest from "effect-test/eventlog/SqlEventJournalSharedTest"
+import * as Arr from "effect/Array"
 import * as EventJournal from "effect/eventlog/EventJournal"
 import * as EventLogMessage from "effect/eventlog/EventLogMessage"
 import * as SqlEventJournal from "effect/eventlog/SqlEventJournal"
@@ -149,9 +150,9 @@ it.layer(TestLayer, { timeout: "30 seconds" })("SqlEventJournal", (it) => {
         )`
       const remoteA = EventJournal.makeRemoteIdUnsafe()
       const remoteB = EventJournal.makeRemoteIdUnsafe()
-      const entries = [remoteEntry("pending").entry, remoteEntry("fromA").entry, remoteEntry("fromB").entry]
+      const entries = Arr.make(remoteEntry("pending").entry, remoteEntry("fromA").entry, remoteEntry("fromB").entry)
       yield* sql`INSERT INTO concurrent_open_entries ${
-        sql.insert(entries.map((entry) => ({
+        sql.insert(Arr.map(entries, (entry) => ({
           id: entry.id,
           event: entry.event,
           primary_key: entry.primaryKey,
@@ -316,6 +317,26 @@ it.layer(TestLayer, { timeout: "30 seconds" })("SqlEventJournal", (it) => {
       yield* Fiber.join(remote)
       const [{ count }] = yield* sql<{ count: number }>`SELECT count FROM callback_projection WHERE id = 'p'`
       assert.strictEqual(count, 2)
+    }))
+
+  it.effect("a write waits for the journal lock held on another connection", () =>
+    Effect.gen(function*() {
+      const journal = yield* SqlEventJournal.make({ entryTable: "locked_entries", remotesTable: "locked_remotes" })
+      const locked = yield* Deferred.make<number>()
+      const release = yield* Deferred.make<void>()
+      // EventLog.replay reads the journal and runs its handlers under this lock.
+      const replay = yield* backendPid.pipe(
+        Effect.flatMap((pid) => Deferred.succeed(locked, pid)),
+        Effect.andThen(Deferred.await(release)),
+        journal.withLock(EventLogMessage.StoreId.make("store")),
+        Effect.forkChild
+      )
+      const holder = yield* Deferred.await(locked)
+      const write = yield* Effect.forkChild(journal.write({ ...localEntry("a"), effect: Effect.succeed }))
+      yield* waitUntilBlockedBy(holder, 1)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(replay)
+      yield* Fiber.join(write)
     }))
 
   it.effect("a write without an outer transaction rolls back its callback's SQL when the callback fails", () =>
